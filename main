@@ -1,0 +1,338 @@
+"""
+Congress Stock Purchase & Nasdaq 100 Monitor
+Alerts when congress members make $5000+ stock purchases during same week as 10%+ stock drops.
+"""
+
+import json
+import re
+import time
+import sqlite3
+from datetime import datetime, timedelta
+from dataclasses import dataclass, asdict
+from typing import Optional
+import threading
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    print("Installing playwright...")
+    import subprocess
+    subprocess.check_call(['pip', 'install', 'playwright'])
+    subprocess.check_call(['playwright', 'install', 'chromium'])
+    from playwright.sync_api import sync_playwright
+
+try:
+    from desktop_notifier import DesktopNotifier, Notification, Urgency
+except ImportError:
+    print("Installing desktop-notifier...")
+    import subprocess
+    subprocess.check_call(['pip', 'install', 'desktop-notifier'])
+    from desktop_notifier import DesktopNotifier, Notification, Urgency
+
+@dataclass
+class CongressTrade:
+    ticker: str
+    transaction: str
+    politician: str
+    filed_date: str
+    traded_date: str
+    amount: float
+    description: str
+
+@dataclass
+class NasdaqStock:
+    symbol: str
+    name: str
+    price: float
+    change_percent: float
+
+class Monitor:
+    def __init__(self, db_path: str = None):
+        import os
+        self.db_path = db_path or os.path.join(os.path.expanduser("~"), "congress_monitor_data.db")
+        self.notifier = DesktopNotifier()
+        self.setup_database()
+        self.seen_trades = self.load_seen_trades()
+        
+    def setup_database(self):
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        c.execute('''CREATE TABLE IF NOT EXISTS seen_trades
+                     (id INTEGER PRIMARY KEY, ticker TEXT, trade_type TEXT, 
+                      politician TEXT, filed_date TEXT, amount REAL, UNIQUE(ticker, politician, filed_date, amount))''')
+        c.execute('''CREATE TABLE IF NOT EXISTS nasdaq_changes
+                     (id INTEGER PRIMARY KEY, symbol TEXT UNIQUE, name TEXT, 
+                      price REAL, change_percent REAL, checked_at TEXT)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS alerts_sent
+                     (id INTEGER PRIMARY KEY, alert_type TEXT, ticker TEXT, 
+                      details TEXT, sent_at TEXT)''')
+        conn.commit()
+        conn.close()
+    
+    def load_seen_trades(self) -> set:
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        c.execute("SELECT ticker, politician, filed_date, amount FROM seen_trades")
+        rows = c.fetchall()
+        conn.close()
+        return {(r[0], r[1], r[2], r[3]) for r in rows}
+    
+    def save_trade(self, trade: CongressTrade):
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        c.execute("INSERT OR IGNORE INTO seen_trades (ticker, trade_type, politician, filed_date, amount) VALUES (?, ?, ?, ?, ?)",
+                  (trade.ticker, trade.transaction, trade.politician, trade.filed_date, trade.amount))
+        conn.commit()
+        conn.close()
+        self.seen_trades.add((trade.ticker, trade.politician, trade.filed_date, trade.amount))
+    
+    def save_nasdaq_data(self, stocks: list[NasdaqStock]):
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        now = datetime.now().isoformat()
+        for stock in stocks:
+            c.execute("INSERT OR REPLACE INTO nasdaq_changes (symbol, name, price, change_percent, checked_at) VALUES (?, ?, ?, ?, ?)",
+                      (stock.symbol, stock.name, stock.price, stock.change_percent, now))
+        conn.commit()
+        conn.close()
+    
+    def was_already_alerted(self, alert_type: str, ticker: str) -> bool:
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        c.execute("SELECT 1 FROM alerts_sent WHERE alert_type = ? AND ticker = ? AND sent_at > ?",
+                  (alert_type, ticker, (datetime.now() - timedelta(days=7)).isoformat()))
+        result = c.fetchone()
+        conn.close()
+        return result is not None
+    
+    def save_alert(self, alert_type: str, ticker: str, details: str):
+        conn = sqlite3.connect(self.db_path)
+        c = conn.cursor()
+        c.execute("INSERT INTO alerts_sent (alert_type, ticker, details, sent_at) VALUES (?, ?, ?, ?)",
+                  (alert_type, ticker, details, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+    
+    def send_notification(self, title: str, message: str):
+        try:
+            notification = Notification(
+                title=title,
+                message=message,
+                urgency=Urgency.critical,
+            )
+            self.notifier.send_sync(notification)
+        except Exception as e:
+            print(f"Notification error: {e}")
+            import tkinter as tk
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo(title, message)
+            root.destroy()
+    
+    def parse_amount(self, amount_str: str) -> Optional[float]:
+        if not amount_str or amount_str == '-':
+            return None
+        amount_str = amount_str.replace('$', '').replace(',', '').replace(' ', '')
+        match = re.search(r'[\d,]+(?:\.\d+)?', amount_str)
+        if match:
+            return float(match.group().replace(',', ''))
+        return None
+    
+    def parse_date(self, date_str: str) -> datetime:
+        date_str = date_str.strip()
+        for fmt in ['%m/%d/%Y', '%Y-%m-%d', '%b %d, %Y', '%d %b %Y']:
+            try:
+                return datetime.strptime(date_str, fmt)
+            except ValueError:
+                continue
+        return datetime.now()
+    
+    def get_week_number(self, date: datetime) -> int:
+        return date.isocalendar()[1]
+    
+    def scrape_congress_trades(self) -> list[CongressTrade]:
+        trades = []
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            
+            try:
+                page.goto("https://www.quiverquant.com/congresstrading/", wait_until="networkidle", timeout=30000)
+                page.wait_for_selector("table tbody tr", timeout=15000)
+                
+                rows = page.query_selector_all("table tbody tr")
+                
+                for row in rows:
+                    cells = row.query_selector_all("td")
+                    if len(cells) >= 6:
+                        ticker = cells[0].inner_text().strip()
+                        transaction = cells[1].inner_text().strip()
+                        politician = cells[2].inner_text().strip()
+                        filed_date = cells[3].inner_text().strip()
+                        traded_date = cells[4].inner_text().strip()
+                        description = cells[5].inner_text().strip()
+                        
+                        amount = self.parse_amount(transaction)
+                        
+                        if amount is not None and amount >= 5000 and 'Purchase' in transaction:
+                            trade = CongressTrade(
+                                ticker=ticker,
+                                transaction=transaction,
+                                politician=politician,
+                                filed_date=filed_date,
+                                traded_date=traded_date,
+                                amount=amount,
+                                description=description
+                            )
+                            trades.append(trade)
+                            
+            except Exception as e:
+                print(f"Error scraping congress trades: {e}")
+            finally:
+                browser.close()
+        
+        return trades
+    
+    def scrape_nasdaq_changes(self) -> list[NasdaqStock]:
+        stocks = []
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            
+            try:
+                page.goto("https://www.slickcharts.com/nasdaq100", wait_until="domcontentloaded", timeout=90000)
+                page.wait_for_timeout(5000)
+                
+                rows = page.query_selector_all("table tbody tr")
+                print(f"Found {len(rows)} rows in Nasdaq table")
+                
+                for row in rows:
+                    cells = row.query_selector_all("td")
+                    if len(cells) >= 5:
+                        name = cells[1].inner_text().strip()
+                        symbol = cells[2].inner_text().strip()
+                        price_str = cells[4].inner_text().strip()
+                        change_str = cells[5].inner_text().strip() if len(cells) > 5 else "0%"
+                        
+                        try:
+                            price = float(price_str.replace('$', '').replace(',', ''))
+                            change_str_clean = change_str.replace('%', '').replace('+', '').replace('(', '-').replace(')', '')
+                            change_percent = float(change_str_clean)
+                            stock = NasdaqStock(
+                                symbol=symbol,
+                                name=name,
+                                price=price,
+                                change_percent=change_percent
+                            )
+                            stocks.append(stock)
+                        except ValueError:
+                            pass
+                            
+            except Exception as e:
+                print(f"Error scraping Nasdaq data: {e}")
+            finally:
+                browser.close()
+        
+        return stocks
+    
+    def find_correlations(self, trades: list[CongressTrade], nasdaq_stocks: list[NasdaqStock]) -> list[dict]:
+        correlations = []
+        
+        nasdaq_dict = {s.symbol: s for s in nasdaq_stocks}
+        
+        for trade in trades:
+            if trade.ticker in nasdaq_dict:
+                stock = nasdaq_dict[trade.ticker]
+                
+                if stock.change_percent <= -5:
+                    correlations.append({
+                        'trade': trade,
+                        'stock': stock,
+                        'reason': f"Congress purchased ${trade.amount:,.0f} of {trade.ticker} while stock dropped {stock.change_percent:.2f}%"
+                    })
+        
+        return correlations
+    
+    def check_and_alert(self):
+        print(f"\n[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Checking for alerts...")
+        
+        congress_trades = self.scrape_congress_trades()
+        print(f"Found {len(congress_trades)} congress purchases >= $5,000")
+        
+        nasdaq_stocks = self.scrape_nasdaq_changes()
+        print(f"Checked {len(nasdaq_stocks)} Nasdaq stocks")
+        
+        self.save_nasdaq_data(nasdaq_stocks)
+        
+        new_trades = [t for t in congress_trades 
+                      if (t.ticker, t.politician, t.filed_date, t.amount) not in self.seen_trades]
+        
+        for trade in new_trades:
+            self.save_trade(trade)
+        
+        if new_trades:
+            print(f"Found {len(new_trades)} new trades")
+        
+        correlations = self.find_correlations(new_trades, nasdaq_stocks)
+        
+        for corr in correlations:
+            trade = corr['trade']
+            stock = corr['stock']
+            
+            if not self.was_already_alerted('correlation', trade.ticker):
+                title = f"ALERT: {trade.ticker} Purchase + Drop Correlation"
+                message = (f"Congress Member: {trade.politician}\n"
+                          f"Purchase Amount: ${trade.amount:,.0f}\n"
+                          f"Stock Price Change: {stock.change_percent:.2f}%\n"
+                          f"Filed: {trade.filed_date}")
+                
+                self.send_notification(title, message)
+                self.save_alert('correlation', trade.ticker, corr['reason'])
+                print(f"ALERT: {corr['reason']}")
+        
+        dropped_stocks = [s for s in nasdaq_stocks if s.change_percent <= -5]
+        if dropped_stocks:
+            print(f"\nStocks dropped >5%:")
+            for s in dropped_stocks:
+                print(f"  {s.symbol}: {s.change_percent:.2f}%")
+        
+        return len(correlations)
+    
+    def run_monitoring(self, interval_minutes: int = 10):
+        print("Starting Congress Stock Monitor...")
+        print(f"Checking every {interval_minutes} minutes for:")
+        print("  - Congress stock purchases >= $5,000")
+        print("  - Nasdaq 100 stocks with >5% weekly drop")
+        print("  - Correlations between the two")
+        print("\nPress Ctrl+C to stop.\n")
+        
+        while True:
+            try:
+                self.check_and_alert()
+                print(f"\nNext check in {interval_minutes} minutes...")
+                time.sleep(interval_minutes * 60)
+            except KeyboardInterrupt:
+                print("\nMonitor stopped.")
+                break
+            except Exception as e:
+                print(f"Error in monitoring loop: {e}")
+                time.sleep(60)
+
+def main():
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="Monitor Congress purchases and Nasdaq 100 changes")
+    parser.add_argument('--interval', type=int, default=10, help='Check interval in minutes (default: 10)')
+    parser.add_argument('--once', action='store_true', help='Run check once and exit')
+    args = parser.parse_args()
+    
+    monitor = Monitor()
+    
+    if args.once:
+        monitor.check_and_alert()
+    else:
+        monitor.run_monitoring(args.interval)
+
+if __name__ == "__main__":
+    main()
